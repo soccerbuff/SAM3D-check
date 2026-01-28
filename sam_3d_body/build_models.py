@@ -2,6 +2,31 @@
 import os
 import torch
 
+# Patch torch.amp for PyTorch < 2.2.0 compatibility (needed for DINOv3)
+if not hasattr(torch.amp, 'custom_fwd'):
+    def custom_fwd(fn=None, **kwargs):
+        """No-op decorator for PyTorch < 2.2.0 compatibility"""
+        if fn is None:
+            # Called with kwargs: @custom_fwd(device_type='cpu')
+            def decorator(func):
+                return func
+            return decorator
+        # Called as @custom_fwd
+        return fn
+    
+    def custom_bwd(fn=None, **kwargs):
+        """No-op decorator for PyTorch < 2.2.0 compatibility"""
+        if fn is None:
+            # Called with kwargs: @custom_bwd(device_type='cpu')
+            def decorator(func):
+                return func
+            return decorator
+        # Called as @custom_bwd
+        return fn
+    
+    torch.amp.custom_fwd = custom_fwd
+    torch.amp.custom_bwd = custom_bwd
+
 from .models.meta_arch import SAM3DBody
 from .utils.config import get_config
 from .utils.checkpoint import load_state_dict

@@ -3,6 +3,46 @@
 import torch
 from torch import nn
 
+# Patch torch.amp for PyTorch < 2.2.0 compatibility
+if not hasattr(torch.amp, 'custom_fwd'):
+    def custom_fwd(fn=None, **kwargs):
+        """No-op decorator for PyTorch < 2.2.0 compatibility"""
+        if fn is None:
+            # Called with kwargs: @custom_fwd(device_type='cpu')
+            def decorator(func):
+                return func
+            return decorator
+        # Called as @custom_fwd
+        return fn
+    
+    def custom_bwd(fn=None, **kwargs):
+        """No-op decorator for PyTorch < 2.2.0 compatibility"""
+        if fn is None:
+            # Called with kwargs: @custom_bwd(device_type='cpu')
+            def decorator(func):
+                return func
+            return decorator
+        # Called as @custom_bwd
+        return fn
+    
+    torch.amp.custom_fwd = custom_fwd
+    torch.amp.custom_bwd = custom_bwd
+
+# Patch torch._dynamo.config for PyTorch < 2.2.0 compatibility
+# DINOv3 code tries to set accumulated_cache_size_limit which doesn't exist in PyTorch 2.1.2
+if hasattr(torch, '_dynamo') and hasattr(torch._dynamo, 'config'):
+    if not hasattr(torch._dynamo.config, 'accumulated_cache_size_limit'):
+        # Monkey-patch __setattr__ to allow setting this attribute
+        _original_setattr = torch._dynamo.config.__class__.__setattr__
+        def _patched_setattr(self, name, value):
+            if name == 'accumulated_cache_size_limit':
+                # Allow setting this specific attribute
+                object.__setattr__(self, name, value)
+            else:
+                # Use original behavior for other attributes
+                _original_setattr(self, name, value)
+        torch._dynamo.config.__class__.__setattr__ = _patched_setattr
+
 
 class Dinov3Backbone(nn.Module):
     def __init__(

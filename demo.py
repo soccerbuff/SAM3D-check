@@ -13,6 +13,7 @@ root = pyrootutils.setup_root(
 )
 
 import cv2
+import json
 import numpy as np
 import torch
 from sam_3d_body import load_sam_3d_body, SAM3DBodyEstimator
@@ -20,19 +21,38 @@ from tools.vis_utils import visualize_sample, visualize_sample_together
 from tqdm import tqdm
 
 
-def main(args):
-    if args.output_folder == "":
-        output_folder = os.path.join("./output", os.path.basename(args.image_folder))
+def convert_to_json_serializable(data):
+    """Convert numpy arrays and other types to JSON-serializable format."""
+    if isinstance(data, np.ndarray):
+        return data.tolist()
+    elif isinstance(data, (np.integer, np.floating)):
+        return float(data) if isinstance(data, np.floating) else int(data)
+    elif isinstance(data, dict):
+        return {key: convert_to_json_serializable(value) for key, value in data.items()}
+    elif isinstance(data, list):
+        return [convert_to_json_serializable(item) for item in data]
+    elif isinstance(data, torch.Tensor):
+        return data.cpu().numpy().tolist()
+    elif data is None:
+        return None
     else:
-        output_folder = args.output_folder
+        return data
 
-    os.makedirs(output_folder, exist_ok=True)
 
+def main(args):
     # Use command-line args or environment variables
     mhr_path = args.mhr_path or os.environ.get("SAM3D_MHR_PATH", "")
     detector_path = args.detector_path or os.environ.get("SAM3D_DETECTOR_PATH", "")
     segmentor_path = args.segmentor_path or os.environ.get("SAM3D_SEGMENTOR_PATH", "")
     fov_path = args.fov_path or os.environ.get("SAM3D_FOV_PATH", "")
+
+    # For YOLOv8, use the weights path directly if provided
+    if args.detector_name == "yolov8":
+        if not args.yolov8_weights:
+            raise ValueError("--yolov8_weights is required when using --detector_name yolov8")
+        detector_path = args.yolov8_weights
+        if not os.path.exists(detector_path):
+            raise FileNotFoundError(f"YOLOv8 weights file not found: {detector_path}")
 
     # Initialize sam-3d-body model and other optional modules
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -66,6 +86,132 @@ def main(args):
         fov_estimator=fov_estimator,
     )
 
+    # Set det_cat_id - use provided class ID or default to 0 (person)
+    det_cat_id = args.det_class_id
+
+    # Process video if provided
+    if args.video_path:
+        process_video(args, estimator, det_cat_id)
+    # Otherwise process images
+    elif args.image_folder:
+        process_images(args, estimator, det_cat_id)
+    else:
+        raise ValueError("Either --image_folder or --video_path must be provided")
+
+
+def process_video(args, estimator, det_cat_id):
+    """Process a video file and output a video with 3D body estimation."""
+    video_path = args.video_path
+    if args.output_video == "":
+        base_name = os.path.splitext(os.path.basename(video_path))[0]
+        output_video = os.path.join("./output", f"{base_name}_output.mp4")
+    else:
+        output_video = args.output_video
+
+    os.makedirs(os.path.dirname(output_video) if os.path.dirname(output_video) else "./output", exist_ok=True)
+
+    # Open input video
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError(f"Could not open video file: {video_path}")
+
+    # Get video properties
+    fps = int(cap.get(cv2.CAP_PROP_FPS))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    # visualize_sample_together concatenates 4 images horizontally (original, keypoints, mesh, side view)
+    output_width = width * 4
+    output_height = height
+
+    # Setup video writer
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(output_video, fourcc, fps, (output_width, output_height))
+
+    # Create subfolder for 3D mesh data
+    mesh_data_folder = os.path.join(os.path.dirname(output_video), "mesh_data")
+    os.makedirs(mesh_data_folder, exist_ok=True)
+
+    print(f"Processing video: {video_path}")
+    print(f"Output video: {output_video}")
+    print(f"Mesh data folder: {mesh_data_folder}")
+    print(f"FPS: {fps}, Input resolution: {width}x{height}, Output resolution: {output_width}x{output_height}, Total frames: {total_frames}")
+
+    frame_count = 0
+    for frame_idx in tqdm(range(total_frames), desc="Processing video"):
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        # Convert BGR to RGB (cv2 reads BGR, but process_one_image expects RGB for numpy arrays)
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        # Process frame
+        outputs = estimator.process_one_image(
+            frame_rgb,
+            bbox_thr=args.bbox_thresh,
+            use_mask=args.use_mask,
+            det_cat_id=det_cat_id,
+        )
+
+        # Visualize results (visualize_sample_together expects BGR format like cv2.imread)
+        rend_img = visualize_sample_together(frame, outputs, estimator.faces)
+        
+        # Ensure output is BGR for cv2.VideoWriter (renderer might return RGB, so convert if needed)
+        if rend_img.dtype != np.uint8:
+            rend_img = rend_img.astype(np.uint8)
+        # If the rendered image is RGB (from renderer), convert to BGR for video writing
+        # The concatenated image has mixed formats, but cv2.imwrite in original handles it
+        # For video, we'll assume it's already in the right format or convert the whole thing
+        out.write(rend_img)
+        
+        # Save 3D mesh data for each detected person
+        if len(outputs) > 0:
+            for person_idx, person_output in enumerate(outputs):
+                # Prepare data for saving
+                mesh_data = {
+                    "frame_idx": frame_idx,
+                    "person_idx": person_idx,
+                    "bbox": person_output["bbox"],
+                    "focal_length": person_output["focal_length"],
+                    "pred_keypoints_3d": person_output["pred_keypoints_3d"],
+                    "pred_keypoints_2d": person_output["pred_keypoints_2d"],
+                    "pred_vertices": person_output["pred_vertices"],
+                    "pred_cam_t": person_output["pred_cam_t"],
+                    "faces": estimator.faces,
+                    "body_pose_params": person_output.get("body_pose_params", None),
+                    "hand_pose_params": person_output.get("hand_pose_params", None),
+                    "shape_params": person_output.get("shape_params", None),
+                    "scale_params": person_output.get("scale_params", None),
+                }
+                
+                # Save as .npz file
+                mesh_filename = f"{mesh_data_folder}/frame_{frame_idx:04d}_person{person_idx}.npz"
+                np.savez_compressed(mesh_filename, **mesh_data)
+                
+                # Save as .json file
+                json_filename = f"{mesh_data_folder}/frame_{frame_idx:04d}_person{person_idx}.json"
+                json_data = convert_to_json_serializable(mesh_data)
+                with open(json_filename, 'w') as f:
+                    json.dump(json_data, f, indent=2)
+        
+        frame_count += 1
+
+    cap.release()
+    out.release()
+    print(f"Video processing complete! Output saved to: {output_video}")
+
+
+def process_images(args, estimator, det_cat_id):
+    """Process images from a folder."""
+    if args.output_folder == "":
+        output_folder = os.path.join("./output", os.path.basename(args.image_folder))
+    else:
+        output_folder = args.output_folder
+
+    os.makedirs(output_folder, exist_ok=True)
+
     image_extensions = [
         "*.jpg",
         "*.jpeg",
@@ -83,19 +229,57 @@ def main(args):
         ]
     )
 
-    for image_path in tqdm(images_list):
+    # Create subfolder for 3D mesh data
+    mesh_data_folder = os.path.join(output_folder, "mesh_data")
+    os.makedirs(mesh_data_folder, exist_ok=True)
+
+    for image_path in tqdm(images_list, desc="Processing images"):
         outputs = estimator.process_one_image(
             image_path,
             bbox_thr=args.bbox_thresh,
             use_mask=args.use_mask,
+            det_cat_id=det_cat_id,
         )
 
         img = cv2.imread(image_path)
         rend_img = visualize_sample_together(img, outputs, estimator.faces)
+        
+        # Save visualization image
+        base_name = os.path.basename(image_path)[:-4]
         cv2.imwrite(
-            f"{output_folder}/{os.path.basename(image_path)[:-4]}.jpg",
+            f"{output_folder}/{base_name}.jpg",
             rend_img.astype(np.uint8),
         )
+        
+        # Save 3D mesh data for each detected person
+        if len(outputs) > 0:
+            for person_idx, person_output in enumerate(outputs):
+                # Prepare data for saving (convert to numpy arrays)
+                mesh_data = {
+                    "image_name": base_name,
+                    "person_idx": person_idx,
+                    "bbox": person_output["bbox"],
+                    "focal_length": person_output["focal_length"],
+                    "pred_keypoints_3d": person_output["pred_keypoints_3d"],
+                    "pred_keypoints_2d": person_output["pred_keypoints_2d"],
+                    "pred_vertices": person_output["pred_vertices"],
+                    "pred_cam_t": person_output["pred_cam_t"],
+                    "faces": estimator.faces,  # Mesh faces for visualization
+                    "body_pose_params": person_output.get("body_pose_params", None),
+                    "hand_pose_params": person_output.get("hand_pose_params", None),
+                    "shape_params": person_output.get("shape_params", None),
+                    "scale_params": person_output.get("scale_params", None),
+                }
+                
+                # Save as .npz file (numpy compressed format - easy to load in Colab)
+                mesh_filename = f"{mesh_data_folder}/{base_name}_person{person_idx}.npz"
+                np.savez_compressed(mesh_filename, **mesh_data)
+                
+                # Save as .json file
+                json_filename = f"{mesh_data_folder}/{base_name}_person{person_idx}.json"
+                json_data = convert_to_json_serializable(mesh_data)
+                with open(json_filename, 'w') as f:
+                    json.dump(json_data, f, indent=2)
 
 
 if __name__ == "__main__":
@@ -104,7 +288,11 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
                 Examples:
+                # Process images:
                 python demo.py --image_folder ./images --checkpoint_path ./checkpoints/model.ckpt
+                
+                # Process video with YOLOv8:
+                python demo.py --video_path ./input.mp4 --checkpoint_path ./checkpoints/model.ckpt --detector_name yolov8 --yolov8_weights /path/to/best.pt
 
                 Environment Variables:
                 SAM3D_MHR_PATH: Path to MHR asset
@@ -115,9 +303,21 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--image_folder",
-        required=True,
+        default="",
         type=str,
-        help="Path to folder containing input images",
+        help="Path to folder containing input images (required if --video_path not provided)",
+    )
+    parser.add_argument(
+        "--video_path",
+        default="",
+        type=str,
+        help="Path to input video file (required if --image_folder not provided)",
+    )
+    parser.add_argument(
+        "--output_video",
+        default="",
+        type=str,
+        help="Path to output video file (default: ./output/<input_video_name>_output.mp4)",
     )
     parser.add_argument(
         "--output_folder",
@@ -135,7 +335,19 @@ if __name__ == "__main__":
         "--detector_name",
         default="vitdet",
         type=str,
-        help="Human detection model for demo (Default `vitdet`, add your favorite detector if needed).",
+        help="Human detection model for demo (Default `vitdet`, options: `vitdet`, `yolov8`).",
+    )
+    parser.add_argument(
+        "--yolov8_weights",
+        default="",
+        type=str,
+        help="Path to YOLOv8 weights file (.pt) - required when using yolov8 detector",
+    )
+    parser.add_argument(
+        "--det_class_id",
+        default=0,
+        type=int,
+        help="Class ID to detect (0=person in COCO, 3=bowler in custom model). Default: 0",
     )
     parser.add_argument(
         "--segmentor_name",

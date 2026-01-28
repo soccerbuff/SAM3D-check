@@ -2,13 +2,34 @@
 
 import os
 
+# Set OpenGL platform BEFORE importing pyrender
+# This must be set before any OpenGL/pyrender imports
+# pyrender supports GLX (with X display), EGL (headless hardware), and OSMesa (software)
 if "PYOPENGL_PLATFORM" not in os.environ:
-    os.environ["PYOPENGL_PLATFORM"] = "egl"
+    if os.environ.get("DISPLAY"):
+        # If DISPLAY is set (Xvfb or real display), prefer GLX (standard for X Window System)
+        os.environ["PYOPENGL_PLATFORM"] = "glx"
+    else:
+        # In pure headless (no DISPLAY), try EGL first (hardware accelerated)
+        # OSMesa can be used manually if EGL fails: export PYOPENGL_PLATFORM=osmesa
+        os.environ["PYOPENGL_PLATFORM"] = "egl"
+
 from typing import List, Optional
 
 import cv2
 import numpy as np
-import pyrender
+
+# Import pyrender - this will initialize OpenGL based on PYOPENGL_PLATFORM
+# If it fails, the error will be caught when Renderer is actually used
+try:
+    import pyrender
+except (ImportError, OSError) as e:
+    # Store the error to re-raise later when renderer is actually used
+    _pyrender_import_error = e
+    pyrender = None
+else:
+    _pyrender_import_error = None
+
 import torch
 import trimesh
 
@@ -175,10 +196,27 @@ class Renderer:
         image = image / 255.0
         h, w = image.shape[:2]
 
-        renderer = pyrender.OffscreenRenderer(
-            viewport_height=h,
-            viewport_width=w,
-        )
+        # Check if pyrender was imported successfully
+        if pyrender is None:
+            raise ImportError(f"pyrender could not be imported: {_pyrender_import_error}")
+        
+        # Try to create renderer with fallback for headless environments
+        try:
+            renderer = pyrender.OffscreenRenderer(
+                viewport_height=h,
+                viewport_width=w,
+            )
+        except Exception as e:
+            # If EGL fails, suggest alternatives
+            current_platform = os.environ.get("PYOPENGL_PLATFORM", "not set")
+            error_msg = (
+                f"Failed to create offscreen renderer with {current_platform}: {e}. "
+                f"Try one of these solutions:\n"
+                f"  1. Use Xvfb: xvfb-run -a python [your_script.py]\n"
+                f"  2. Use OSMesa: export PYOPENGL_PLATFORM=osmesa (requires: sudo apt-get install libosmesa6-dev)\n"
+                f"  3. Configure EGL properly for your GPU drivers"
+            )
+            raise RuntimeError(error_msg) from e
 
         camera_translation = cam_t.copy()
         camera_translation[0] *= -1.0
@@ -299,9 +337,17 @@ class Renderer:
         render_res=[256, 256],
     ):
 
-        renderer = pyrender.OffscreenRenderer(
-            viewport_width=render_res[0], viewport_height=render_res[1], point_size=1.0
-        )
+        # Check if pyrender was imported successfully
+        if pyrender is None:
+            raise ImportError(f"pyrender could not be imported: {_pyrender_import_error}")
+        
+        # Try to create renderer
+        try:
+            renderer = pyrender.OffscreenRenderer(
+                viewport_width=render_res[0], viewport_height=render_res[1], point_size=1.0
+            )
+        except Exception as e:
+            raise RuntimeError(f"Failed to create offscreen renderer: {e}") from e
         # material = pyrender.MetallicRoughnessMaterial(
         #     metallicFactor=0.0,
         #     alphaMode='OPAQUE',
